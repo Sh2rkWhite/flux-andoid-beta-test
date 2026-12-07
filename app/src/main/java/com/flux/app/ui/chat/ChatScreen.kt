@@ -110,6 +110,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -156,7 +157,9 @@ import com.flux.app.ui.clock
 import com.flux.app.ui.components.pressable
 import com.flux.app.ui.components.solid
 import com.flux.app.ui.dayTitle
+import com.flux.app.ui.gifts.LocalGiftCard
 import com.flux.app.ui.gifts.ModelImage
+import com.flux.app.ui.gifts.NftArt
 import com.flux.app.ui.home.ChatAvatar
 import com.flux.app.ui.startOfDay
 import com.flux.app.ui.theme.LocalPalette
@@ -402,11 +405,17 @@ fun ChatScreen(meId: String, chatId: String, onBack: () -> Unit, onSendGift: (St
                             val outgoing = m.senderId == meId
                             Box(Modifier.fillMaxWidth().padding(top = if (item.top) 2.dp else 7.dp).animateItem(
                                 fadeInSpec = spring(stiffness = 400f), placementSpec = spring(dampingRatio = 0.8f, stiffness = 500f))) {
-                                MessageRow(m, outgoing, p, st.fontSize, st.bubbleRadius, item.top, item.bottom, isGroup && !outgoing && !item.top,
-                                    onReply = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); reply = m },
-                                    onCopy = { clipboard.setText(AnnotatedString(m.text)) },
-                                    onDelete = { scope.launch { c.chats.deleteMessage(m) } },
-                                    onLongPress = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) })
+                                when (m.kind) {
+                                    // Service line above a gift: "You sent a gift worth N stars".
+                                    "system" -> SystemChip(m.text)
+                                    "gift" -> GiftMessage(m, meId)
+                                    else -> MessageRow(m, outgoing, p, st.fontSize, st.bubbleRadius, item.top, item.bottom,
+                                        isGroup && !outgoing && !item.top,
+                                        onReply = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); reply = m },
+                                        onCopy = { clipboard.setText(AnnotatedString(m.text)) },
+                                        onDelete = { scope.launch { c.chats.deleteMessage(m) } },
+                                        onLongPress = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) })
+                                }
                             }
                         }
                     }
@@ -820,10 +829,6 @@ private fun Bubble(m: MessageEntity, outgoing: Boolean, p: Palette, fontSize: Fl
                     VoiceContent(m, outgoing, p)
                     Meta(m, outgoing, p, Modifier.align(Alignment.End))
                 }
-                "gift" -> {
-                    GiftContent(m, p, fontSize)
-                    Meta(m, outgoing, p, Modifier.align(Alignment.End))
-                }
                 else -> TextWithMeta(m.text, m, outgoing, p, fontSize, textColor)
             }
         }
@@ -923,17 +928,111 @@ private fun VoiceContent(m: MessageEntity, outgoing: Boolean, p: Palette) {
     }
 }
 
-/** iOS GiftBubble: the gift's model, title, "Gift" and the sender's note. */
+/** Centred service line above a gift ("You sent a gift worth N stars"), like the day pills. */
 @Composable
-private fun GiftContent(m: MessageEntity, p: Palette, fontSize: Float) {
+private fun SystemChip(text: String) {
+    val p = LocalPalette.current
+    Box(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp), contentAlignment = Alignment.Center) {
+        Text(text, style = rob(12f, FontWeight.Medium), color = Color.White, textAlign = TextAlign.Center,
+            modifier = Modifier.background(Color.Black.copy(alpha = if (p.isLight) 0.16f else 0.32f), CircleShape)
+                .padding(horizontal = 12.dp, vertical = 5.dp))
+    }
+}
+
+/**
+ * Gift card in the chat, as on iOS:
+ *  - a regular gift: neutral card, model, "Gift for <name>", the note and a View button;
+ *  - an upgraded (NFT) gift: the backdrop gradient and pattern, the model, "Title #number",
+ *    Model / Symbol / Backdrop rows and the diagonal "gift" ribbon.
+ * View opens the full gift card (read-only when the gift belongs to the other person).
+ */
+@Composable
+private fun GiftMessage(m: MessageEntity, meId: String) {
+    val c = FluxApplication.container
+    val p = LocalPalette.current
+    val giftCard = LocalGiftCard.current
+    val gift by remember(m.giftId) { c.gifts.gift(m.giftId ?: "") }.collectAsState(initial = null)
+    val accounts by remember { c.session.allAccounts() }.collectAsState(initial = emptyList())
     val coll = Nft.collection(m.giftCatalogId)
     val cfg = Nft.config(m.giftCatalogId)
-    Column(Modifier.widthIn(min = 170.dp).padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (coll != null && !coll.isEmpty) ModelImage(coll, coll.originalFile, Modifier.size(96.dp), px = 256)
-        else Icon(Icons.Rounded.CardGiftcard, null, tint = p.accent, modifier = Modifier.size(64.dp))
-        Text(cfg?.title ?: "", style = rob(15f, FontWeight.Medium), color = p.text)
-        Text(tr("gift"), style = rob(12f), color = p.muted)
-        if (m.text.isNotEmpty()) Text(m.text, style = rob(fontSize), color = p.text, textAlign = TextAlign.Center)
+    val g = gift
+    val look = if (g != null && coll != null) coll.look(g.nftModel, g.nftBackdrop, g.nftPattern) else null
+    val isNft = look != null
+    val owner = g?.let { owned -> accounts.firstOrNull { it.id == owned.ownerId } }
+    val recipient = when {
+        g == null -> ""
+        g.ownerId == meId -> tr("gift_for_you")
+        else -> String.format(tr("gift_for"), owner?.name ?: "")
+    }
+    val title = coll?.giftName ?: cfg?.title ?: tr("gift")
+    val number = g?.nftNumber
+    val ink = look?.backdrop?.text ?: p.text
+    val inkMuted = ink.copy(alpha = 0.72f)
+
+    Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.widthIn(max = 300.dp).clip(RoundedCornerShape(24.dp))
+                .background(if (isNft) (look?.backdrop?.edge ?: p.card) else p.card),
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.fillMaxWidth().height(if (isNft) 150.dp else 132.dp), contentAlignment = Alignment.Center) {
+                    when {
+                        isNft && coll != null && look != null ->
+                            NftArt(coll, look.model.file, look.backdrop, look.pattern, Modifier.fillMaxSize(),
+                                modelScale = 0.58f, centerY = 0.5f)
+                        coll != null && !coll.isEmpty -> ModelImage(coll, coll.originalFile, Modifier.size(108.dp), px = 192)
+                        else -> Icon(Icons.Rounded.CardGiftcard, null, tint = p.accent, modifier = Modifier.size(56.dp))
+                    }
+                }
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        if (isNft && number != null) "$title #${Nft.grouped(number)}" else title,
+                        style = rob(17f, FontWeight.Bold), color = ink, textAlign = TextAlign.Center,
+                    )
+                    if (recipient.isNotEmpty()) {
+                        Text(recipient, style = rob(13f), color = if (isNft) inkMuted else p.muted, textAlign = TextAlign.Center)
+                    }
+                    if (isNft && look != null) {
+                        Spacer(Modifier.height(4.dp))
+                        GiftInfoRow(tr("nft_model"), look.model.name, ink, inkMuted)
+                        GiftInfoRow(tr("nft_symbol"), look.pattern.name, ink, inkMuted)
+                        GiftInfoRow(tr("nft_backdrop"), look.backdrop.name, ink, inkMuted)
+                    }
+                    if (m.text.isNotEmpty()) {
+                        Text(m.text, style = rob(14f), color = if (isNft) inkMuted else p.text, textAlign = TextAlign.Center)
+                    }
+                    if (g != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Box(
+                            Modifier.fillMaxWidth().height(42.dp).pressable { giftCard.open(g.id) }
+                                .background(p.accent, RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(tr("gift_view"), style = rob(15f, FontWeight.Medium), color = Color.White)
+                        }
+                    }
+                }
+            }
+            if (isNft) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).offset(x = 18.dp, y = 8.dp).rotate(45f)
+                        .background(Color.Black.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 24.dp, vertical = 3.dp),
+                ) {
+                    Text(tr("gift").lowercase(), style = rob(11f, FontWeight.Medium), color = Color.White)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GiftInfoRow(label: String, value: String, ink: Color, inkMuted: Color) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = rob(13f), color = inkMuted, modifier = Modifier.weight(1f))
+        Text(value, style = rob(13f, FontWeight.Medium), color = ink)
     }
 }

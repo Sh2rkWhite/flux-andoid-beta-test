@@ -34,14 +34,14 @@ val Context.fluxStore: DataStore<Preferences> by preferencesDataStore(name = "fl
 
 class AppContainer(context: Context) {
     val db: FluxDatabase = Room.databaseBuilder(context, FluxDatabase::class.java, "flux.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val settings = SettingsRepo(context.fluxStore, scope)
     val media = MediaStore(context)
     val sync = SyncRepo(context, db, settings)
     val chats = ChatRepo(db, media, { settings.state.value.language }, sync)
     val session = SessionRepo(db, context.fluxStore, scope, chats, media, sync)
-    val gifts = GiftRepo(db, context, chats)
+    val gifts = GiftRepo(db, context, chats) { settings.state.value.language }
     val recorder = VoiceRecorder(context, media)
     val player = AudioPlayerCenter()
 }
@@ -344,6 +344,7 @@ data class OutgoingMessage(
     val file: StoredFile? = null,
     val duration: Double = 0.0,
     val giftCatalogId: String? = null,
+    val giftId: String? = null,
     val replyTo: MessageEntity? = null,
 )
 
@@ -414,7 +415,7 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
             UUID.randomUUID().toString(), target, sender.id, sender.name, draft.text, kind = draft.kind, status = status,
             createdAt = now, replyText = draft.replyTo?.let { previewText(it) }, replySender = draft.replyTo?.senderName,
             payloadPath = draft.file?.path, fileName = draft.file?.name, fileSize = draft.file?.size ?: 0,
-            duration = draft.duration, giftCatalogId = draft.giftCatalogId, syncId = syncId,
+            duration = draft.duration, giftCatalogId = draft.giftCatalogId, syncId = syncId, giftId = draft.giftId,
         )
         if ((chat.kind == "group" || chat.kind == "channel") && chat.peerId != null) {
             var mineMsg: MessageEntity? = null

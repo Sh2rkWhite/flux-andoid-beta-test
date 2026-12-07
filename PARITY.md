@@ -48,7 +48,7 @@ Status: DONE = ported, PARTIAL = ported with gaps (noted), TODO = not yet ported
 | Context menu: reply, copy, share, delete; swipe left to reply | DropdownMenu + drag | DONE |
 | Photo / file attachments, file export | Photo picker (up to 10, 1600 px) and document picker; files in filesDir/media; open / share via FileProvider | DONE |
 | Voice messages (record, play) | MediaRecorder AAC .m4a, recording row; shared MediaPlayer with waveform progress | DONE |
-| Gift messages (GiftBubble) | Gift bubble (model, title, note); sent on buy and transfer | DONE |
+| Gift messages (GiftBubble) | Gift card in chat: regular gift (model, "Gift for <name>", note, View) and NFT card (backdrop gradient + pattern, "Title #number", Model / Symbol / Backdrop rows, ribbon, View); service line "You sent a gift worth N stars" / "You transferred the gift to a new owner — Name" | DONE |
 | Message search in chat | Header search filters text and file names | DONE |
 
 ## Settings
@@ -85,7 +85,7 @@ Status: DONE = ported, PARTIAL = ported with gaps (noted), TODO = not yet ported
 | Profile orbit (fixed slots, max 8, bob <= 3 dp), gift grid | GiftOrbit + GiftGrid; only gifts the owner pinned ("Pin to profile") go around the avatar | DONE (differs from iOS, which falls back to all NFTs) |
 | Transfer, wear, sell, pin, hide, copy name | GiftCard menu and actions | DONE |
 | Convert to stars (unupgraded) | Sell gives 85% of price, as iOS sellPrice | DONE |
-| Gift bubble in chat | GiftContent bubble | DONE |
+| Gift bubble in chat | GiftMessage card (regular / NFT) + SystemChip | DONE |
 | Assets: NFT packs + Plush Pepe | Gradle copyGiftAssets + verifyGiftAssets -> assets/gifts | DONE |
 
 ## Design

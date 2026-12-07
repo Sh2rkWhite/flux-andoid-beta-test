@@ -10,6 +10,7 @@ import androidx.room.Upsert
 import com.flux.app.gifts.Nft
 import com.flux.app.gifts.NftConfig
 import com.flux.app.gifts.NftLook
+import com.flux.app.ui.L10n
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -69,7 +70,8 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
 }
 
 /** iOS GiftService: buy, upgrade, transfer, sell, wear, hide, pin. Errors are L10n keys. */
-class GiftRepo(private val db: FluxDatabase, context: Context, private val chats: ChatRepo) {
+class GiftRepo(private val db: FluxDatabase, context: Context, private val chats: ChatRepo,
+               private val language: () -> String) {
     private val prefs = context.getSharedPreferences("flux_gifts", Context.MODE_PRIVATE)
 
     fun gifts(owner: String): Flow<List<OwnedGiftEntity>> = db.gifts().forOwner(owner)
@@ -78,7 +80,10 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
     fun sold(catalogId: String): Int = prefs.getInt("gift.sold.$catalogId", 0)
     fun remaining(cfg: NftConfig): Int = maxOf(0, cfg.limit - sold(cfg.catalogId))
 
-    /** Buys the gift for `recipient`; a gift bubble (note as its caption) goes into the DM, as on iOS. */
+    /**
+     * Buys the gift for `recipient`. As on iOS the chat gets a service line ("You sent a gift worth
+     * N stars") and then the gift card itself, which shows the gift's model, rarity and recipient.
+     */
     suspend fun send(cfg: NftConfig, senderId: String, recipient: AccountEntity, note: String): String? =
         withContext(Dispatchers.IO) {
             val sender = db.accounts().get(senderId) ?: return@withContext "save_failed"
@@ -87,11 +92,15 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
             val serial = sold(cfg.catalogId) + 1
             prefs.edit().putInt("gift.sold.${cfg.catalogId}", serial).apply()
             db.accounts().update(sender.copy(stars = sender.stars - cfg.price))
-            db.gifts().upsert(OwnedGiftEntity(UUID.randomUUID().toString(), cfg.catalogId, recipient.id, sender.id, sender.name,
+            val giftId = UUID.randomUUID().toString()
+            db.gifts().upsert(OwnedGiftEntity(giftId, cfg.catalogId, recipient.id, sender.id, sender.name,
                 note.trim(), serial))
             if (recipient.id != sender.id) {
-                val chat = chats.openDirect(db.accounts().get(sender.id) ?: sender, recipient)
-                chats.send(chat.id, sender, OutgoingMessage(kind = "gift", text = note.trim(), giftCatalogId = cfg.catalogId))
+                val chat = chats.openDirect(sender, recipient)
+                chats.send(chat.id, sender, OutgoingMessage(kind = "system",
+                    text = String.format(L10n.t("gift_sent_service", language()), cfg.price)))
+                chats.send(chat.id, sender, OutgoingMessage(kind = "gift", text = note.trim(),
+                    giftCatalogId = cfg.catalogId, giftId = giftId))
             }
             null
         }
@@ -128,7 +137,7 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
         stars
     }
 
-    /** iOS GiftService.transfer: new owner, sender becomes the current owner, gift bubble in the DM. */
+    /** iOS GiftService.transfer: new owner, sender becomes the current owner, gift card in the DM. */
     suspend fun transfer(gift: OwnedGiftEntity, recipient: AccountEntity) = withContext(Dispatchers.IO) {
         val sender = db.accounts().get(gift.ownerId)
         db.gifts().upsert(gift.copy(ownerId = recipient.id, nftOwnerName = if (gift.isNft) recipient.name else null,
@@ -136,7 +145,9 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
             worn = false, isPinned = false, hidden = false))
         if (sender != null && sender.id != recipient.id) {
             val chat = chats.openDirect(sender, recipient)
-            chats.send(chat.id, sender, OutgoingMessage(kind = "gift", giftCatalogId = gift.catalogId))
+            chats.send(chat.id, sender, OutgoingMessage(kind = "system",
+                text = String.format(L10n.t("gift_transfer_service", language()), recipient.name)))
+            chats.send(chat.id, sender, OutgoingMessage(kind = "gift", giftCatalogId = gift.catalogId, giftId = gift.id))
         }
     }
 

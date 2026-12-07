@@ -77,6 +77,8 @@ data class MessageEntity(
     val giftCatalogId: String? = null,
     /** Firestore message document id; shared by every local copy of one sent message. */
     val syncId: String? = null,
+    /** OwnedGift id for gift messages: the bubble shows that gift's model / rarity / recipient. */
+    val giftId: String? = null,
 )
 
 @Dao
@@ -132,7 +134,7 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE chatId = :chatId AND senderId != :me AND status != 'read'") suspend fun unreadMessages(chatId: String, me: String): List<MessageEntity>
 }
 
-@Database(entities = [AccountEntity::class, ChatEntity::class, MessageEntity::class, OwnedGiftEntity::class], version = 6, exportSchema = false)
+@Database(entities = [AccountEntity::class, ChatEntity::class, MessageEntity::class, OwnedGiftEntity::class], version = 7, exportSchema = false)
 abstract class FluxDatabase : RoomDatabase() {
     abstract fun accounts(): AccountDao
     abstract fun chats(): ChatDao
@@ -174,5 +176,12 @@ val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
 val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE chats ADD COLUMN username TEXT")
+    }
+}
+
+/** v6 -> v7: gift messages point at the owned gift they show. */
+val MIGRATION_6_7 = object : androidx.room.migration.Migration(6, 7) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE messages ADD COLUMN giftId TEXT")
     }
 }
