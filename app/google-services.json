@@ -8,9 +8,9 @@
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:144204690132:android:9409eaa49bc07851814141",
+        "mobilesdk_app_id": "1:144204690132:android:5ffc76572118e2b9814141",
         "android_client_info": {
-          "package_name": "com.example.flux"
+          "package_name": "com.flux.app"
         }
       },
       "oauth_client": [],
