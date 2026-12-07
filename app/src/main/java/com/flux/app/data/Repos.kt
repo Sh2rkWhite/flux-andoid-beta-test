@@ -41,7 +41,7 @@ class AppContainer(context: Context) {
     val sync = SyncRepo(context, db, settings)
     val chats = ChatRepo(db, media, { settings.state.value.language }, sync)
     val session = SessionRepo(db, context.fluxStore, scope, chats, media, sync)
-    val gifts = GiftRepo(db, context, chats) { settings.state.value.language }
+    val gifts = GiftRepo(db, context, chats, sync) { settings.state.value.language }
     val recorder = VoiceRecorder(context, media)
     val player = AudioPlayerCenter()
 }
@@ -232,10 +232,12 @@ class SessionRepo(
         val acc = db.accounts().byEmail(email.trim())
         if (acc == null) {
             // First launch on this phone for an account that lives in Firebase.
-            val remote = sync.remoteAccount(email, password) ?: return@withContext "account_not_found"
-            store.edit { it[pwKey(remote.id)] = KeystoreCipher.encrypt(PasswordHasher.hash(password)) }
-            chats.ensureSaved(remote)
-            store.edit { it[sessionKey] = remote.id }
+            val remote = sync.remoteAccount(email, password)
+            remote.error?.let { return@withContext it }
+            val remoteAcc = remote.account ?: return@withContext "account_not_found"
+            store.edit { it[pwKey(remoteAcc.id)] = KeystoreCipher.encrypt(PasswordHasher.hash(password)) }
+            chats.ensureSaved(remoteAcc)
+            store.edit { it[sessionKey] = remoteAcc.id }
             return@withContext null
         }
         if (!checkPassword(acc.id, password)) return@withContext "wrong_password"

@@ -3,6 +3,7 @@ package com.flux.app.data
 import android.content.Context
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
 import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseAuthWeakPasswordException
@@ -36,6 +37,9 @@ sealed interface SyncState {
 /** Result of creating the Firebase side of a new account. `error` is an L10n key. */
 data class RemoteAuth(val uid: String?, val error: String? = null)
 
+/** Result of signing in on a device where the account does not exist yet. */
+data class RemoteSignIn(val account: AccountEntity?, val error: String? = null)
+
 /**
  * Firestore mirror of chats and messages. Room stays the source the UI reads; this class listens to
  * Firestore and writes changes into Room, and pushes local sends / state changes up.
@@ -64,6 +68,7 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
     private var me: AccountEntity? = null
     private var job: Job? = null
     private var chatsListener: ListenerRegistration? = null
+    private var giftsListener: ListenerRegistration? = null
     private val chatListeners = HashMap<String, ListenerRegistration>()
     private val extra = mutableListOf<ListenerRegistration>()
     private val peerListeners = HashMap<String, ListenerRegistration>()
@@ -118,7 +123,11 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
         try {
             val res = a.signInWithEmailAndPassword(account.email, password).await()
             val u = res.user?.uid ?: return@withContext
-            if (account.firebaseUid != u) db.accounts().update(account.copy(firebaseUid = u))
+            val fresh = account.copy(firebaseUid = u)
+            if (account.firebaseUid != u) db.accounts().update(fresh)
+            // A user registered here before Firebase was added has no profile document yet.
+            val exists = try { fdb?.collection("users")?.document(u)?.get()?.await()?.exists() } catch (e: Exception) { true }
+            if (exists != true) publishProfile(fresh)
         } catch (e: FirebaseAuthInvalidUserException) {
             // Account created before Firebase was added: register it now with the same password.
             try {
@@ -134,27 +143,33 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
     }
 
     /** Sign-in on a phone where this account does not exist yet: Firebase Auth + the users document. */
-    suspend fun remoteAccount(email: String, password: String): AccountEntity? = withContext(Dispatchers.IO) {
-        val a = auth ?: return@withContext null
-        try {
-            val res = a.signInWithEmailAndPassword(email.trim(), password).await()
-            val u = res.user?.uid ?: return@withContext null
-            val doc = fdb?.collection("users")?.document(u)?.get()?.await() ?: return@withContext null
-            if (!doc.exists()) return@withContext null
-            val name = doc.getString("name") ?: return@withContext null
-            val local = AccountEntity(
-                id = UUID.randomUUID().toString(), name = name,
-                username = doc.getString("username") ?: name.lowercase().replace(" ", "_"),
-                email = doc.getString("email") ?: email.trim().lowercase(),
-                bio = doc.getString("bio") ?: "",
-                createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis(),
-                firebaseUid = u,
-            )
-            db.accounts().insert(local)
-            local
+    suspend fun remoteAccount(email: String, password: String): RemoteSignIn = withContext(Dispatchers.IO) {
+        val a = auth ?: return@withContext RemoteSignIn(null, "account_not_found")
+        val res = try {
+            a.signInWithEmailAndPassword(email.trim(), password).await()
+        } catch (e: FirebaseAuthInvalidCredentialsException) {
+            return@withContext RemoteSignIn(null, "wrong_password")
+        } catch (e: FirebaseAuthInvalidUserException) {
+            return@withContext RemoteSignIn(null, "account_not_found")
         } catch (e: Exception) {
-            null
+            return@withContext RemoteSignIn(null, "account_not_found")
         }
+        val u = res.user?.uid ?: return@withContext RemoteSignIn(null, "account_not_found")
+        val doc = try { fdb?.collection("users")?.document(u)?.get()?.await() } catch (e: Exception) { null }
+        val fallback = email.trim().substringBefore('@').replaceFirstChar { it.uppercase() }
+        val local = AccountEntity(
+            id = UUID.randomUUID().toString(),
+            name = doc?.getString("name") ?: fallback,
+            username = doc?.getString("username") ?: ("user_" + u.take(8)).lowercase(),
+            email = doc?.getString("email") ?: email.trim().lowercase(),
+            bio = doc?.getString("bio") ?: "",
+            createdAt = doc?.getLong("createdAt") ?: System.currentTimeMillis(),
+            firebaseUid = u,
+        )
+        db.accounts().insert(local)
+        // Accounts created before the profile document existed: publish one now.
+        if (doc == null || !doc.exists()) publishProfile(local)
+        RemoteSignIn(local)
     }
 
     suspend fun updatePassword(newPassword: String) = withContext(Dispatchers.IO) {
@@ -226,6 +241,7 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
 
     private fun stopListeners() {
         chatsListener?.remove(); chatsListener = null
+        giftsListener?.remove(); giftsListener = null
         chatListeners.values.forEach { it.remove() }; chatListeners.clear()
         extra.forEach { it.remove() }; extra.clear()
         peerListeners.values.forEach { it.remove() }; peerListeners.clear()
@@ -242,6 +258,8 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
             try {
                 publishProfile(account)
                 pushLocalChats(account, u)
+                backfillMessages(account, u)
+                pushLocalGifts(account, u)
                 extra += fs.collection("users").document(u).addSnapshotListener { doc, _ ->
                     if (doc != null && doc.exists()) scope.launch { applyUser(account.id, doc) }
                 }
@@ -252,6 +270,8 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
                             snap != null -> scope.launch { applyChats(account.id, u, snap) }
                         }
                     }
+                giftsListener = fs.collection("gifts").whereEqualTo("ownerUid", u)
+                    .addSnapshotListener { snap, _ -> if (snap != null) scope.launch { applyGifts(account.id, u, snap) } }
             } catch (e: Exception) {
                 _state.value = SyncState.Error(e.message ?: "sync error")
             }
@@ -360,19 +380,133 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
         val fresh = db.chats().get(chat.id) ?: chat
         val sid = fresh.syncId ?: pushChatNow(fresh, sender, u) ?: return@withContext
         try {
-            fs.collection("chats").document(sid).collection("messages").document(syncId).set(
-                mapOf(
-                    "senderUid" to u, "senderName" to sender.name, "kind" to m.kind, "text" to m.text,
-                    "fileName" to m.fileName, "fileSize" to m.fileSize, "duration" to m.duration,
-                    "giftCatalogId" to m.giftCatalogId, "createdAt" to m.createdAt,
-                    "replyText" to m.replyText, "replySender" to m.replySender,
-                )
-            ).await()
+            fs.collection("chats").document(sid).collection("messages").document(syncId)
+                .set(messageData(m, u, sender.name), SetOptions.merge()).await()
             fs.collection("chats").document(sid).set(
                 mapOf("lastMessage" to preview, "lastActivity" to m.createdAt), SetOptions.merge()
             ).await()
         } catch (e: Exception) { }
         Unit
+    }
+
+    private fun messageData(m: MessageEntity, u: String, senderName: String): Map<String, Any?> = mapOf(
+        "senderUid" to u, "senderName" to senderName, "kind" to m.kind, "text" to m.text,
+        "fileName" to m.fileName, "fileSize" to m.fileSize, "duration" to m.duration,
+        "giftCatalogId" to m.giftCatalogId, "giftId" to m.giftId, "createdAt" to m.createdAt,
+        "replyText" to m.replyText, "replySender" to m.replySender,
+    )
+
+    /** Uploads this account's earlier messages so a new phone gets its history back (once per account). */
+    private suspend fun backfillMessages(account: AccountEntity, u: String) {
+        val fs = fdb ?: return
+        if (prefs.getBoolean("backfilled.$u", false)) return
+        for (chat in db.chats().forOwnerOnce(account.id)) {
+            val sid = chat.syncId ?: continue
+            val mine = db.messages().allForChat(chat.id).filter { it.senderId == account.id }.takeLast(300)
+            for (m in mine) {
+                val mid = m.syncId ?: continue
+                try {
+                    fs.collection("chats").document(sid).collection("messages").document(mid)
+                        .set(messageData(m, u, account.name), SetOptions.merge()).await()
+                } catch (e: Exception) { }
+            }
+        }
+        prefs.edit().putBoolean("backfilled.$u", true).apply()
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Gifts
+    // ------------------------------------------------------------------------------------------
+
+    /** A local id -> Firebase uid; null when the local account is not linked yet. */
+    private suspend fun uidOf(localId: String?): String? {
+        if (localId == null) return null
+        val acc = db.accounts().get(localId) ?: return localId // already a Firebase uid
+        return acc.firebaseUid
+    }
+
+    private suspend fun pushLocalGifts(account: AccountEntity, u: String) {
+        for (g in db.gifts().allOnce()) {
+            val owner = uidOf(g.ownerId)
+            val sender = uidOf(g.senderId)
+            if (owner != u && sender != u) continue
+            pushGiftNow(g, owner, sender)
+        }
+    }
+
+    private suspend fun pushGiftNow(g: OwnedGiftEntity, ownerUid: String?, senderUid: String?): Boolean {
+        val fs = fdb ?: return false
+        // Without the owner's Firebase uid the gift cannot be delivered yet; it is uploaded once
+        // that account is linked (from its own session).
+        if (ownerUid == null) return false
+        return try {
+            fs.collection("gifts").document(g.id).set(giftData(g, ownerUid, senderUid), SetOptions.merge()).await()
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun giftData(g: OwnedGiftEntity, ownerUid: String?, senderUid: String?): Map<String, Any?> = mapOf(
+        "ownerUid" to ownerUid, "senderUid" to senderUid, "catalogId" to g.catalogId,
+        "senderName" to g.senderName, "note" to g.note, "serial" to g.serial, "createdAt" to g.createdAt,
+        "nftModel" to g.nftModel, "nftBackdrop" to g.nftBackdrop, "nftPattern" to g.nftPattern,
+        "nftNumber" to g.nftNumber, "nftOwnerName" to g.nftOwnerName, "upgradedAt" to g.upgradedAt,
+        "nftIssued" to g.nftIssued, "nftTotal" to g.nftTotal, "nftValueStars" to g.nftValueStars,
+        "worn" to g.worn, "pinned" to g.isPinned, "hidden" to g.hidden,
+    )
+
+    /** Called by GiftRepo after every change, so gifts survive a reinstall and reach another phone. */
+    suspend fun pushGift(gift: OwnedGiftEntity) = withContext(Dispatchers.IO) {
+        if (uid == null) return@withContext
+        pushGiftNow(gift, uidOf(gift.ownerId), uidOf(gift.senderId))
+        Unit
+    }
+
+    /** Wear changes several gifts of one owner (only one is worn), so push the whole set. */
+    suspend fun pushGiftsOf(ownerId: String) = withContext(Dispatchers.IO) {
+        if (uid == null) return@withContext
+        for (g in db.gifts().allOnce()) if (g.ownerId == ownerId) pushGiftNow(g, uidOf(g.ownerId), uidOf(g.senderId))
+        Unit
+    }
+
+    suspend fun deleteGift(id: String) = withContext(Dispatchers.IO) {
+        if (uid == null) return@withContext
+        try { fdb?.collection("gifts")?.document(id)?.delete()?.await() } catch (e: Exception) { }
+        Unit
+    }
+
+    private suspend fun applyGifts(meId: String, u: String, snap: QuerySnapshot) {
+        for (doc in snap.documents) {
+            val ownerUid = doc.getString("ownerUid") ?: continue
+            val existing = db.gifts().get(doc.id)
+            val catalogId = doc.getString("catalogId") ?: existing?.catalogId ?: continue
+            val ownerId = if (ownerUid == u) meId else db.accounts().byFirebaseUid(ownerUid)?.id ?: ownerUid
+            val senderUid = doc.getString("senderUid")
+            val senderId = senderUid?.let { db.accounts().byFirebaseUid(it)?.id ?: it } ?: existing?.senderId
+            db.gifts().upsert(OwnedGiftEntity(
+                id = doc.id,
+                catalogId = catalogId,
+                ownerId = ownerId,
+                senderId = senderId,
+                senderName = doc.getString("senderName") ?: existing?.senderName ?: "",
+                note = doc.getString("note") ?: existing?.note ?: "",
+                serial = (doc.getLong("serial") ?: existing?.serial?.toLong() ?: 0L).toInt(),
+                isPinned = doc.getBoolean("pinned") ?: existing?.isPinned ?: false,
+                createdAt = doc.getLong("createdAt") ?: existing?.createdAt ?: System.currentTimeMillis(),
+                nftModel = doc.getString("nftModel") ?: existing?.nftModel,
+                nftBackdrop = doc.getString("nftBackdrop") ?: existing?.nftBackdrop,
+                nftPattern = doc.getString("nftPattern") ?: existing?.nftPattern,
+                nftNumber = (doc.getLong("nftNumber") ?: existing?.nftNumber?.toLong())?.toInt(),
+                nftOwnerName = doc.getString("nftOwnerName") ?: existing?.nftOwnerName,
+                upgradedAt = doc.getLong("upgradedAt") ?: existing?.upgradedAt,
+                nftIssued = (doc.getLong("nftIssued") ?: existing?.nftIssued?.toLong())?.toInt(),
+                nftTotal = (doc.getLong("nftTotal") ?: existing?.nftTotal?.toLong())?.toInt(),
+                nftValueStars = (doc.getLong("nftValueStars") ?: existing?.nftValueStars?.toLong())?.toInt(),
+                worn = doc.getBoolean("worn") ?: existing?.worn ?: false,
+                hidden = doc.getBoolean("hidden") ?: existing?.hidden ?: false,
+            ))
+        }
     }
 
     /** Pinned / muted / draft travel with the account (iOS keeps them per device; this is the cloud part). */
@@ -554,6 +688,7 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
                 duration = doc.getDouble("duration") ?: 0.0,
                 giftCatalogId = doc.getString("giftCatalogId"),
                 syncId = doc.id,
+                giftId = doc.getString("giftId") ?: existing?.giftId,
             )
             db.messages().insert(msg)
             if (createdAt >= newestAt) {

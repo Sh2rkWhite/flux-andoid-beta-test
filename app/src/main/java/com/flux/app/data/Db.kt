@@ -118,6 +118,7 @@ interface ChatDao {
 @Dao
 interface MessageDao {
     @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY createdAt ASC") fun forChat(chatId: String): Flow<List<MessageEntity>>
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY createdAt ASC") suspend fun allForChat(chatId: String): List<MessageEntity>
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun insert(message: MessageEntity)
     @Query("DELETE FROM messages WHERE id = :id") suspend fun delete(id: String)
     @Query("DELETE FROM messages WHERE chatId = :chatId") suspend fun clear(chatId: String)

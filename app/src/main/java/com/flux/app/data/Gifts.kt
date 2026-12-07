@@ -46,6 +46,7 @@ data class OwnedGiftEntity(
 @Dao
 interface GiftDao {
     @Query("SELECT * FROM gifts WHERE ownerId = :owner ORDER BY isPinned DESC, createdAt DESC") fun forOwner(owner: String): Flow<List<OwnedGiftEntity>>
+    @Query("SELECT * FROM gifts") suspend fun allOnce(): List<OwnedGiftEntity>
     @Query("SELECT * FROM gifts WHERE id = :id") fun observe(id: String): Flow<OwnedGiftEntity?>
     @Query("SELECT * FROM gifts WHERE id = :id") suspend fun get(id: String): OwnedGiftEntity?
     @Upsert suspend fun upsert(gift: OwnedGiftEntity)
@@ -71,7 +72,7 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
 
 /** iOS GiftService: buy, upgrade, transfer, sell, wear, hide, pin. Errors are L10n keys. */
 class GiftRepo(private val db: FluxDatabase, context: Context, private val chats: ChatRepo,
-               private val language: () -> String) {
+               private val sync: SyncRepo, private val language: () -> String) {
     private val prefs = context.getSharedPreferences("flux_gifts", Context.MODE_PRIVATE)
 
     fun gifts(owner: String): Flow<List<OwnedGiftEntity>> = db.gifts().forOwner(owner)
@@ -93,8 +94,9 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
             prefs.edit().putInt("gift.sold.${cfg.catalogId}", serial).apply()
             db.accounts().update(sender.copy(stars = sender.stars - cfg.price))
             val giftId = UUID.randomUUID().toString()
-            db.gifts().upsert(OwnedGiftEntity(giftId, cfg.catalogId, recipient.id, sender.id, sender.name,
-                note.trim(), serial))
+            val owned = OwnedGiftEntity(giftId, cfg.catalogId, recipient.id, sender.id, sender.name, note.trim(), serial)
+            db.gifts().upsert(owned)
+            sync.pushGift(owned)
             if (recipient.id != sender.id) {
                 val chat = chats.openDirect(sender, recipient)
                 chats.send(chat.id, sender, OutgoingMessage(kind = "system",
@@ -119,9 +121,11 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
         val number = minOf(prefs.getInt(key, 0) + 1, cfg.supply)
         prefs.edit().putInt(key, number).apply()
         db.accounts().update(payer.copy(stars = payer.stars - Nft.UPGRADE_PRICE))
-        db.gifts().upsert(gift.copy(nftModel = look.model.name, nftBackdrop = look.backdrop.name, nftPattern = look.pattern.name,
+        val updated = gift.copy(nftModel = look.model.name, nftBackdrop = look.backdrop.name, nftPattern = look.pattern.name,
             nftNumber = number, nftOwnerName = payer.name, upgradedAt = System.currentTimeMillis(), nftIssued = number,
-            nftTotal = cfg.supply, nftValueStars = Nft.valueStars(look, cfg.price)))
+            nftTotal = cfg.supply, nftValueStars = Nft.valueStars(look, cfg.price))
+        db.gifts().upsert(updated)
+        sync.pushGift(updated)
         null
     }
 
@@ -134,15 +138,18 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
         val stars = sellPrice(gift)
         db.accounts().get(ownerId)?.let { db.accounts().update(it.copy(stars = it.stars + stars)) }
         db.gifts().delete(gift.id)
+        sync.deleteGift(gift.id)
         stars
     }
 
     /** iOS GiftService.transfer: new owner, sender becomes the current owner, gift card in the DM. */
     suspend fun transfer(gift: OwnedGiftEntity, recipient: AccountEntity) = withContext(Dispatchers.IO) {
         val sender = db.accounts().get(gift.ownerId)
-        db.gifts().upsert(gift.copy(ownerId = recipient.id, nftOwnerName = if (gift.isNft) recipient.name else null,
+        val updated = gift.copy(ownerId = recipient.id, nftOwnerName = if (gift.isNft) recipient.name else null,
             senderId = sender?.id ?: gift.senderId, senderName = sender?.name ?: gift.senderName,
-            worn = false, isPinned = false, hidden = false))
+            worn = false, isPinned = false, hidden = false)
+        db.gifts().upsert(updated)
+        sync.pushGift(updated)
         if (sender != null && sender.id != recipient.id) {
             val chat = chats.openDirect(sender, recipient)
             chats.send(chat.id, sender, OutgoingMessage(kind = "system",
@@ -156,17 +163,22 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
         val wear = !gift.worn
         if (wear) db.gifts().clearWorn(gift.ownerId)
         db.gifts().upsert(gift.copy(worn = wear))
+        sync.pushGiftsOf(gift.ownerId)
     }
 
     /** Hiding a gift also takes it off the avatar orbit. */
     suspend fun toggleHidden(gift: OwnedGiftEntity) = withContext(Dispatchers.IO) {
-        db.gifts().upsert(gift.copy(hidden = !gift.hidden, isPinned = if (!gift.hidden) false else gift.isPinned))
+        val updated = gift.copy(hidden = !gift.hidden, isPinned = if (!gift.hidden) false else gift.isPinned)
+        db.gifts().upsert(updated)
+        sync.pushGift(updated)
     }
 
     /** Pin = show around the avatar (8 slots). Returns an L10n error key when all slots are taken. */
     suspend fun togglePin(gift: OwnedGiftEntity): String? = withContext(Dispatchers.IO) {
         if (!gift.isPinned && db.gifts().pinnedCount(gift.ownerId) >= MAX_PINNED) return@withContext "gift_pin_limit"
-        db.gifts().upsert(gift.copy(isPinned = !gift.isPinned))
+        val updated = gift.copy(isPinned = !gift.isPinned)
+        db.gifts().upsert(updated)
+        sync.pushGift(updated)
         null
     }
 

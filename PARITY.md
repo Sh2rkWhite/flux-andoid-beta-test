@@ -100,6 +100,6 @@ Status: DONE = ported, PARTIAL = ported with gaps (noted), TODO = not yet ported
 | Item | Status |
 |---|---|
 | Firebase Auth (same email + password as the app), account linking on sign-in | DONE |
-| Firestore sync: chats, messages, read ticks, drafts, pin / mute, profile | DONE — see [FIREBASE.md](FIREBASE.md); inactive without `app/google-services.json` |
+| Firestore sync: chats, messages, read ticks, drafts, pin / mute, profile, gifts | DONE — see [FIREBASE.md](FIREBASE.md); inactive without `app/google-services.json` |
 | Media in Firebase Storage, avatar sync | TODO (Storage not connected yet) |
 | Push notifications (FCM) | TODO |
