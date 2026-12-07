@@ -99,8 +99,10 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
             sync.pushGift(owned)
             if (recipient.id != sender.id) {
                 val chat = chats.openDirect(sender, recipient)
+                val lang = language()
                 chats.send(chat.id, sender, OutgoingMessage(kind = "system",
-                    text = String.format(L10n.t("gift_sent_service", language()), cfg.price)))
+                    text = String.format(L10n.t("gift_sent_service", lang), cfg.price),
+                    incomingText = String.format(L10n.t("gift_received_service", lang), cfg.price)))
                 chats.send(chat.id, sender, OutgoingMessage(kind = "gift", text = note.trim(),
                     giftCatalogId = cfg.catalogId, giftId = giftId))
             }
@@ -152,8 +154,10 @@ class GiftRepo(private val db: FluxDatabase, context: Context, private val chats
         sync.pushGift(updated)
         if (sender != null && sender.id != recipient.id) {
             val chat = chats.openDirect(sender, recipient)
+            val lang = language()
             chats.send(chat.id, sender, OutgoingMessage(kind = "system",
-                text = String.format(L10n.t("gift_transfer_service", language()), recipient.name)))
+                text = String.format(L10n.t("gift_transfer_service", lang), recipient.name),
+                incomingText = String.format(L10n.t("gift_transfer_received", lang), sender.name)))
             chats.send(chat.id, sender, OutgoingMessage(kind = "gift", giftCatalogId = gift.catalogId, giftId = gift.id))
         }
     }

@@ -373,7 +373,8 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
     }
 
     /** Sends one message. Returns nothing: Room is already updated locally. */
-    suspend fun pushMessage(chat: ChatEntity, sender: AccountEntity, m: MessageEntity, preview: String) = withContext(Dispatchers.IO) {
+    suspend fun pushMessage(chat: ChatEntity, sender: AccountEntity, m: MessageEntity, preview: String,
+                            incomingText: String? = null) = withContext(Dispatchers.IO) {
         val u = uid ?: return@withContext
         val fs = fdb ?: return@withContext
         val syncId = m.syncId ?: return@withContext
@@ -381,7 +382,7 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
         val sid = fresh.syncId ?: pushChatNow(fresh, sender, u) ?: return@withContext
         try {
             fs.collection("chats").document(sid).collection("messages").document(syncId)
-                .set(messageData(m, u, sender.name), SetOptions.merge()).await()
+                .set(messageData(m, u, sender.name, incomingText), SetOptions.merge()).await()
             fs.collection("chats").document(sid).set(
                 mapOf("lastMessage" to preview, "lastActivity" to m.createdAt), SetOptions.merge()
             ).await()
@@ -389,8 +390,9 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
         Unit
     }
 
-    private fun messageData(m: MessageEntity, u: String, senderName: String): Map<String, Any?> = mapOf(
+    private fun messageData(m: MessageEntity, u: String, senderName: String, incomingText: String? = null): Map<String, Any?> = mapOf(
         "senderUid" to u, "senderName" to senderName, "kind" to m.kind, "text" to m.text,
+        "textIncoming" to incomingText,
         "fileName" to m.fileName, "fileSize" to m.fileSize, "duration" to m.duration,
         "giftCatalogId" to m.giftCatalogId, "giftId" to m.giftId, "createdAt" to m.createdAt,
         "replyText" to m.replyText, "replySender" to m.replySender,
@@ -670,12 +672,14 @@ class SyncRepo(private val context: Context, private val db: FluxDatabase, priva
             }
             val existing = db.messages().bySync(chatId, doc.id)
             val createdAt = doc.getLong("createdAt") ?: 0L
+            val outText = doc.getString("text") ?: ""
+            val inText = doc.getString("textIncoming") ?: outText
             val msg = MessageEntity(
                 id = existing?.id ?: UUID.randomUUID().toString(),
                 chatId = chatId,
                 senderId = senderId,
                 senderName = sender?.name ?: doc.getString("senderName") ?: "",
-                text = doc.getString("text") ?: "",
+                text = if (outgoing) outText else inText,
                 kind = doc.getString("kind") ?: "text",
                 status = status,
                 createdAt = createdAt,

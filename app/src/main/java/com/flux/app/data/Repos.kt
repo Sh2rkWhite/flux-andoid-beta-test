@@ -348,6 +348,8 @@ data class OutgoingMessage(
     val giftCatalogId: String? = null,
     val giftId: String? = null,
     val replyTo: MessageEntity? = null,
+    /** Text stored in the other side's copy (service lines read differently for sender and receiver). */
+    val incomingText: String? = null,
 )
 
 /** Chats are per-owner copies; a direct message is delivered into the peer's own copy (iOS ChatService). */
@@ -413,23 +415,24 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
         val now = System.currentTimeMillis()
         // One Firestore document per sent message; every local copy carries the same syncId.
         val syncId = UUID.randomUUID().toString()
-        fun make(target: String, status: String) = MessageEntity(
-            UUID.randomUUID().toString(), target, sender.id, sender.name, draft.text, kind = draft.kind, status = status,
+        fun make(target: String, status: String, text: String) = MessageEntity(
+            UUID.randomUUID().toString(), target, sender.id, sender.name, text, kind = draft.kind, status = status,
             createdAt = now, replyText = draft.replyTo?.let { previewText(it) }, replySender = draft.replyTo?.senderName,
             payloadPath = draft.file?.path, fileName = draft.file?.name, fileSize = draft.file?.size ?: 0,
             duration = draft.duration, giftCatalogId = draft.giftCatalogId, syncId = syncId, giftId = draft.giftId,
         )
+        val incomingText = draft.incomingText ?: draft.text
         if ((chat.kind == "group" || chat.kind == "channel") && chat.peerId != null) {
             var mineMsg: MessageEntity? = null
             for (copy in db.chats().groupCopies(chat.peerId)) {
                 val mine = copy.ownerId == sender.id
-                val m = make(copy.id, if (mine) "delivered" else "incoming")
+                val m = make(copy.id, if (mine) "delivered" else "incoming", if (mine) draft.text else incomingText)
                 db.messages().insert(m)
                 db.chats().upsert(copy.copy(lastMessageText = previewText(m), lastActivity = now,
                     unread = if (mine || copy.isMuted) copy.unread else copy.unread + 1, draft = if (mine) "" else copy.draft))
                 if (mine) mineMsg = m
             }
-            mineMsg?.let { sync.pushMessage(chat, sender, it, previewText(it)) }
+            mineMsg?.let { sync.pushMessage(chat, sender, it, previewText(it), draft.incomingText) }
             return
         }
         var delivered = chat.kind != "direct"
@@ -437,7 +440,7 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
             val peer = db.accounts().get(chat.peerId)
             if (peer != null) {
                 val target = openDirect(peer, sender)
-                val copy = make(target.id, "incoming")
+                val copy = make(target.id, "incoming", incomingText)
                 db.messages().insert(copy)
                 db.chats().upsert(target.copy(lastMessageText = previewText(copy), lastActivity = now,
                     unread = if (target.isMuted) target.unread else target.unread + 1))
@@ -445,10 +448,10 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
             }
         }
         // As on iOS: one tick first, two ticks a moment later once the copy is in the peer's chat.
-        val m = make(chat.id, if (chat.kind == "saved") "read" else "sent")
+        val m = make(chat.id, if (chat.kind == "saved") "read" else "sent", draft.text)
         db.messages().insert(m)
         db.chats().upsert(chat.copy(lastMessageText = previewText(m), lastActivity = now, draft = ""))
-        sync.pushMessage(chat, sender, m, previewText(m))
+        sync.pushMessage(chat, sender, m, previewText(m), draft.incomingText)
         if (delivered && chat.kind != "saved") scope.launch {
             delay(450)
             db.messages().markDelivered(m.id)
