@@ -855,7 +855,16 @@ private fun Meta(m: MessageEntity, outgoing: Boolean, p: Palette, modifier: Modi
 @Composable
 private fun ImageContent(m: MessageEntity) {
     val c = FluxApplication.container
-    val path = m.payloadPath ?: return
+    val p = LocalPalette.current
+    val path = m.payloadPath
+    if (path == null || !File(path).exists()) {
+        // Sent from another phone: the picture itself is not uploaded (no Firebase Storage yet).
+        Box(Modifier.size(180.dp, 120.dp).clip(RoundedCornerShape(12.dp)).background(p.accent.copy(alpha = 0.12f)),
+            contentAlignment = Alignment.Center) {
+            Icon(Icons.Rounded.Photo, null, tint = p.accent, modifier = Modifier.size(40.dp))
+        }
+        return
+    }
     AsyncImage(
         model = File(path), contentDescription = null, contentScale = ContentScale.Fit,
         modifier = Modifier.widthIn(max = 240.dp).heightIn(max = 320.dp).clip(RoundedCornerShape(12.dp))

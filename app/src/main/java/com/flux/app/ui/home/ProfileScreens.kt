@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material3.AlertDialog
@@ -145,6 +146,9 @@ fun UserProfileScreen(meId: String, userId: String, onBack: () -> Unit, onOpenCh
 fun GroupProfileScreen(meId: String, chatId: String, onBack: () -> Unit, onOpenUser: (String) -> Unit, onClosedChat: () -> Unit) {
     val c = FluxApplication.container
     val p = LocalPalette.current
+    val toast = LocalToast.current
+    val clipboard = LocalClipboardManager.current
+    val copied = tr("copied")
     val scope = rememberCoroutineScope()
     val chat by remember(chatId) { c.chats.chat(chatId) }.collectAsState(initial = null)
     val accounts by remember { c.session.allAccounts() }.collectAsState(initial = emptyList())
@@ -173,6 +177,23 @@ fun GroupProfileScreen(meId: String, chatId: String, onBack: () -> Unit, onOpenU
             }
 
             if (ch.about.isNotEmpty()) SettingsCard { InfoLine(Icons.Rounded.Info, ch.about, tr("description_label")) }
+
+            // Channels: the public @username and the link generated from it, tap to copy.
+            val handle = ch.username ?: ""
+            if (isChannel && handle.isNotEmpty()) {
+                val link = "https://flux.app/@$handle"
+                SettingsCard(tr("channel_link_label")) {
+                    InfoLine(Icons.Rounded.AlternateEmail, "@$handle", tr("channel_username_label"), valueColor = p.accent) {
+                        clipboard.setText(AnnotatedString("@$handle"))
+                        toast.show(copied)
+                    }
+                    LineDivider()
+                    InfoLine(Icons.Rounded.Link, link, tr("channel_link_label")) {
+                        clipboard.setText(AnnotatedString(link))
+                        toast.show(copied)
+                    }
+                }
+            }
 
             SettingsCard(tr(if (isChannel) "subscribers_label" else "members_label") + " · ${members.size}") {
                 members.forEachIndexed { i, a ->

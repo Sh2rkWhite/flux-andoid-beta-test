@@ -94,13 +94,25 @@ fun CreateGroupScreen(meId: String, kind: String, onBack: () -> Unit, onOpenChat
     val accounts by remember { c.session.allAccounts() }.collectAsState(initial = emptyList())
     var title by remember { mutableStateOf("") }
     var about by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
     val picked = remember { mutableStateListOf<String>() }
     val scope = rememberCoroutineScope()
     val needName = tr("enter_name")
+    val isChannel = kind == "channel"
+    val handle = username.trim().removePrefix("@").trim()
+    val invalidUsername = tr("invalid_username")
+    val takenUsername = tr("username_taken")
     Column(Modifier.fillMaxSize().background(p.bg).imePadding()) {
         SubHeader(tr(if (kind == "channel") "new_channel" else "new_group"), onBack)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             FluxField(title, { title = it }, tr("group_title_label"), p.text, p.muted, p.card, p.border, p.accent)
+            if (isChannel) {
+                FluxField(username, { username = it.filter { ch -> ch.isLetterOrDigit() || ch == '_' || ch == '@' } },
+                    tr("channel_username_label"), p.text, p.muted, p.card, p.border, p.accent)
+                // The channel link is built from the username; this is what people will open.
+                Text("flux.app/@" + handle.ifEmpty { "username" }, style = rob(13f, FontWeight.Medium),
+                    color = if (handle.isEmpty()) p.muted else p.accent, modifier = Modifier.padding(start = 6.dp))
+            }
             FluxField(about, { about = it }, tr("description_label"), p.text, p.muted, p.card, p.border, p.accent, singleLine = false)
             SettingsCard(tr("members_label")) {
                 val others = accounts.filter { it.id != meId }
@@ -124,11 +136,24 @@ fun CreateGroupScreen(meId: String, kind: String, onBack: () -> Unit, onOpenChat
             PrimaryButton(tr("create")) {
                 val mine = me ?: return@PrimaryButton
                 if (title.isBlank()) { toast.show(needName); return@PrimaryButton }
-                scope.launch { onOpenChat(c.chats.createGroup(mine, kind, title, about, picked.toList()).id) }
+                if (isChannel && !CHANNEL_USERNAME.matches(handle)) { toast.show(invalidUsername); return@PrimaryButton }
+                scope.launch {
+                    if (isChannel) {
+                        // Local copies first, then the public handles collection when signed in.
+                        if (c.chats.channelUsernameTaken(handle)) { toast.show(takenUsername); return@launch }
+                        if (!c.sync.handleAvailable(handle)) { toast.show(takenUsername); return@launch }
+                    }
+                    val chat = c.chats.createGroup(mine, kind, title, about, picked.toList(),
+                        username = if (isChannel) handle else null)
+                    if (isChannel) c.sync.claimHandle(handle, chat.id)?.let { toast.show(tr(it)) }
+                    onOpenChat(chat.id)
+                }
             }
         }
     }
 }
+
+private val CHANNEL_USERNAME = Regex("^[A-Za-z0-9_]{3,32}$")
 
 @Composable
 fun PrimaryButton(text: String, onClick: () -> Unit) {

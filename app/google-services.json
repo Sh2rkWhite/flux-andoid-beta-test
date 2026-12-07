@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "144204690132",
+    "firebase_url": "https://my-messenger-app1-default-rtdb.europe-west1.firebasedatabase.app",
+    "project_id": "my-messenger-app1",
+    "storage_bucket": "my-messenger-app1.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:144204690132:android:9409eaa49bc07851814141",
+        "android_client_info": {
+          "package_name": "com.example.flux"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBwjtYuig442nt84flY8K97g9Hg5YINqJI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

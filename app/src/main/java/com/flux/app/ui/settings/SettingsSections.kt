@@ -381,6 +381,22 @@ fun SectionScreen(name: String, meId: String, onBack: () -> Unit) {
                 SettingsCard {
                     SettingsRowItem(Icons.Rounded.Tune, hex(0x78716C), tr("reset_settings"), chevron = false) { s.resetAll(); toast.show(done) }
                 }
+                SettingsCard(tr("sync_title")) {
+                    val syncState by c.sync.state.collectAsState()
+                    val status = when (val state = syncState) {
+                        com.flux.app.data.SyncState.Disabled -> tr("sync_no_config")
+                        com.flux.app.data.SyncState.Off -> tr("sync_off")
+                        com.flux.app.data.SyncState.SignedOut -> tr("sync_sign_in")
+                        is com.flux.app.data.SyncState.Online -> state.email
+                        is com.flux.app.data.SyncState.Error -> state.message
+                    }
+                    SettingsRowItem(null, p.accent, tr("sync_status"), status, chevron = false)
+                    ToggleItem(tr("sync_enabled"), tr("sync_enabled_sub"), st.syncEnabled) {
+                        s.setSyncEnabled(it)
+                        c.sync.restart()
+                    }
+                    SettingsRowItem(null, p.accent, tr("sync_media_note"), null, chevron = false)
+                }
                 SettingsCard {
                     SettingsRowItem(null, p.accent, tr("data_location"), tr("data_location_sub"), chevron = false)
                     SettingsRowItem(null, p.accent, tr("password_storage"), tr("password_storage_sub"), chevron = false)

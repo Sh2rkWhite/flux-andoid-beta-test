@@ -25,6 +25,8 @@ data class AccountEntity(
     val plusUntil: Long = 0,
     /** Absolute path of the profile photo (512 px JPEG in filesDir/avatars), null = initials. */
     val avatarPath: String? = null,
+    /** Firebase Auth UID once the account is linked; null = local only. */
+    val firebaseUid: String? = null,
 ) {
     val plusActive: Boolean get() = plusUntil > System.currentTimeMillis()
     val handle: String get() = "@$username"
@@ -46,6 +48,12 @@ data class ChatEntity(
     val draft: String = "",
     /** Comma-separated member account IDs (groups / channels). */
     val members: String = "",
+    /** Firestore document id in the chats collection once the chat is synced. */
+    val syncId: String? = null,
+    /** DM partner's Firebase UID (the partner may not exist as a local account). */
+    val peerUid: String? = null,
+    /** Public channel handle (channels only): flux.app/@username. */
+    val username: String? = null,
 )
 
 @Entity(tableName = "messages", indices = [Index("chatId")])
@@ -67,6 +75,8 @@ data class MessageEntity(
     /** Voice length in seconds. */
     val duration: Double = 0.0,
     val giftCatalogId: String? = null,
+    /** Firestore message document id; shared by every local copy of one sent message. */
+    val syncId: String? = null,
 )
 
 @Dao
@@ -77,6 +87,7 @@ interface AccountDao {
     @Query("SELECT * FROM accounts WHERE id = :id") suspend fun get(id: String): AccountEntity?
     @Query("SELECT * FROM accounts WHERE lower(email) = lower(:email) LIMIT 1") suspend fun byEmail(email: String): AccountEntity?
     @Query("SELECT * FROM accounts WHERE lower(username) = lower(:username) LIMIT 1") suspend fun byUsername(username: String): AccountEntity?
+    @Query("SELECT * FROM accounts WHERE firebaseUid = :uid LIMIT 1") suspend fun byFirebaseUid(uid: String): AccountEntity?
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insert(account: AccountEntity)
     @Update suspend fun update(account: AccountEntity)
     @Query("DELETE FROM accounts WHERE id = :id") suspend fun delete(id: String)
@@ -91,6 +102,10 @@ interface ChatDao {
     @Query("SELECT * FROM chats WHERE ownerId = :owner AND peerId = :peer AND kind = 'direct' LIMIT 1")
     fun observeDirect(owner: String, peer: String): Flow<ChatEntity?>
     @Query("SELECT * FROM chats WHERE peerId = :key AND kind IN ('group','channel')") suspend fun groupCopies(key: String): List<ChatEntity>
+    @Query("SELECT * FROM chats WHERE ownerId = :owner AND syncId = :syncId LIMIT 1") suspend fun bySync(owner: String, syncId: String): ChatEntity?
+    @Query("SELECT * FROM chats WHERE ownerId = :owner AND syncId IS NULL") suspend fun unsynced(owner: String): List<ChatEntity>
+    @Query("SELECT * FROM chats WHERE lower(username) = lower(:username) AND kind = 'channel' LIMIT 1")
+    suspend fun channelByUsername(username: String): ChatEntity?
     @Query("SELECT COUNT(*) FROM chats WHERE ownerId = :owner") suspend fun count(owner: String): Int
     @Query("SELECT * FROM chats WHERE ownerId = :owner") suspend fun forOwnerOnce(owner: String): List<ChatEntity>
     @Query("SELECT * FROM chats WHERE peerId = :peer AND kind = 'direct'") suspend fun directWithPeer(peer: String): List<ChatEntity>
@@ -112,9 +127,12 @@ interface MessageDao {
     @Query("UPDATE messages SET status = 'delivered' WHERE id = :id AND status = 'sent'") suspend fun markDelivered(id: String)
     @Query("SELECT payloadPath FROM messages WHERE chatId = :chatId AND payloadPath IS NOT NULL") suspend fun payloads(chatId: String): List<String>
     @Query("SELECT COUNT(*) FROM messages WHERE payloadPath = :path") suspend fun payloadUses(path: String): Int
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND syncId = :syncId LIMIT 1") suspend fun bySync(chatId: String, syncId: String): MessageEntity?
+    @Query("SELECT COUNT(*) FROM messages WHERE chatId = :chatId AND senderId != :me AND createdAt > :since") suspend fun countAfter(chatId: String, me: String, since: Long): Int
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND senderId != :me AND status != 'read'") suspend fun unreadMessages(chatId: String, me: String): List<MessageEntity>
 }
 
-@Database(entities = [AccountEntity::class, ChatEntity::class, MessageEntity::class, OwnedGiftEntity::class], version = 4, exportSchema = false)
+@Database(entities = [AccountEntity::class, ChatEntity::class, MessageEntity::class, OwnedGiftEntity::class], version = 6, exportSchema = false)
 abstract class FluxDatabase : RoomDatabase() {
     abstract fun accounts(): AccountDao
     abstract fun chats(): ChatDao
@@ -139,5 +157,22 @@ val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
         db.execSQL("ALTER TABLE messages ADD COLUMN fileSize INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE messages ADD COLUMN duration REAL NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE messages ADD COLUMN giftCatalogId TEXT")
+    }
+}
+
+/** v4 -> v5: Firebase linking (account UID, Firestore chat / message ids). */
+val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE accounts ADD COLUMN firebaseUid TEXT")
+        db.execSQL("ALTER TABLE chats ADD COLUMN syncId TEXT")
+        db.execSQL("ALTER TABLE chats ADD COLUMN peerUid TEXT")
+        db.execSQL("ALTER TABLE messages ADD COLUMN syncId TEXT")
+    }
+}
+
+/** v5 -> v6: public @username of channels. */
+val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE chats ADD COLUMN username TEXT")
     }
 }

@@ -11,6 +11,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Firebase config: either commit app/google-services.json or store it base64-encoded in the
+      # GOOGLE_SERVICES_JSON secret. Without it the app builds with cloud sync disabled.
+      - name: Add google-services.json (optional)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            echo "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json
+            echo "::notice::google-services.json restored from secret"
+          fi
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -51,6 +61,12 @@ jobs:
           if [ -z "$KEYSTORE_BASE64" ]; then echo "::notice::Signing secrets not set, release build skipped"; echo "ok=false" >> "$GITHUB_OUTPUT"; else echo "ok=true" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/checkout@v4
         if: steps.secrets.outputs.ok == 'true'
+      - name: Add google-services.json (optional)
+        if: steps.secrets.outputs.ok == 'true'
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then echo "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json; fi
       - uses: actions/setup-java@v5
         if: steps.secrets.outputs.ok == 'true'
         with:

@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -32,12 +33,14 @@ import java.util.UUID
 val Context.fluxStore: DataStore<Preferences> by preferencesDataStore(name = "flux")
 
 class AppContainer(context: Context) {
-    val db: FluxDatabase = Room.databaseBuilder(context, FluxDatabase::class.java, "flux.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
+    val db: FluxDatabase = Room.databaseBuilder(context, FluxDatabase::class.java, "flux.db")
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val settings = SettingsRepo(context.fluxStore, scope)
     val media = MediaStore(context)
-    val chats = ChatRepo(db, media) { settings.state.value.language }
-    val session = SessionRepo(db, context.fluxStore, scope, chats, media)
+    val sync = SyncRepo(context, db, settings)
+    val chats = ChatRepo(db, media, { settings.state.value.language }, sync)
+    val session = SessionRepo(db, context.fluxStore, scope, chats, media, sync)
     val gifts = GiftRepo(db, context, chats)
     val recorder = VoiceRecorder(context, media)
     val player = AudioPlayerCenter()
@@ -62,6 +65,8 @@ data class UiSettings(
     val avatarPrivacy: String = "everybody",
     val forwardPrivacy: String = "everybody",
     val giftPrivacy: String = "everybody",
+    /** Firestore sync of chats and messages (needs app/google-services.json). */
+    val syncEnabled: Boolean = true,
     /** Archived chat IDs (iOS AppSettings.archivedChats). Not reset with the other settings. */
     val archivedChats: Set<String> = emptySet(),
 )
@@ -105,6 +110,7 @@ class SettingsRepo(private val store: DataStore<Preferences>, private val scope:
             avatarPrivacy = p[stringPreferencesKey("settings.avatarPrivacy")] ?: "everybody",
             forwardPrivacy = p[stringPreferencesKey("settings.forwardPrivacy")] ?: "everybody",
             giftPrivacy = p[stringPreferencesKey("settings.giftPrivacy")] ?: "everybody",
+            syncEnabled = p[booleanPreferencesKey("settings.syncEnabled")] ?: true,
             archivedChats = p[K.archived] ?: emptySet(),
         )
     }.stateIn(scope, SharingStarted.Eagerly, UiSettings())
@@ -119,6 +125,7 @@ class SettingsRepo(private val store: DataStore<Preferences>, private val scope:
     /** Generic toggles / pickers: `name` is the iOS AppSettings property name. */
     fun setFlag(name: String, v: Boolean) = put { it[booleanPreferencesKey("settings.$name")] = v }
     fun setChoice(name: String, v: String) = put { it[stringPreferencesKey("settings.$name")] = v }
+    fun setSyncEnabled(v: Boolean) = put { it[booleanPreferencesKey("settings.syncEnabled")] = v }
 
     fun toggleArchive(chatId: String) = put {
         val now = it[K.archived] ?: emptySet()
@@ -153,9 +160,10 @@ sealed interface SessionState {
 class SessionRepo(
     private val db: FluxDatabase,
     private val store: DataStore<Preferences>,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val chats: ChatRepo,
     private val media: MediaStore,
+    private val sync: SyncRepo,
 ) {
     private val sessionKey = stringPreferencesKey("session.current")
     private fun pwKey(id: String) = stringPreferencesKey("pw.$id")
@@ -164,6 +172,19 @@ class SessionRepo(
         val id = p[sessionKey]
         if (id.isNullOrEmpty()) SessionState.LoggedOut else SessionState.LoggedIn(id)
     }.stateIn(scope, SharingStarted.Eagerly, SessionState.Loading)
+
+    init {
+        // Sessions restored on launch (and account switches) start the Firestore listeners for that account.
+        scope.launch {
+            state.collect { s ->
+                when (s) {
+                    is SessionState.LoggedIn -> db.accounts().get(s.accountId)?.let { sync.start(it) }
+                    SessionState.LoggedOut -> sync.stop()
+                    SessionState.Loading -> Unit
+                }
+            }
+        }
+    }
 
     fun account(id: String): Flow<AccountEntity?> = db.accounts().observe(id)
     fun allAccounts(): Flow<List<AccountEntity>> = db.accounts().all()
@@ -183,7 +204,10 @@ class SessionRepo(
     suspend fun signUp(name: String, email: String, username: String, password: String): String? = withContext(Dispatchers.Default) {
         validateSignUp(name, email, username, password)?.let { return@withContext it }
         val user = username.trim().removePrefix("@")
-        val acc = AccountEntity(UUID.randomUUID().toString(), name.trim(), user, email.trim().lowercase())
+        // The Firebase account is created first: a collision means the address is used on another phone.
+        val remote = sync.createUser(email.trim().lowercase(), password, name.trim(), user, "", System.currentTimeMillis())
+        if (remote.error != null) return@withContext remote.error
+        val acc = AccountEntity(UUID.randomUUID().toString(), name.trim(), user, email.trim().lowercase(), firebaseUid = remote.uid)
         db.accounts().insert(acc)
         val hashed = PasswordHasher.hash(password)
         store.edit { it[pwKey(acc.id)] = KeystoreCipher.encrypt(hashed) }
@@ -192,21 +216,36 @@ class SessionRepo(
         null
     }
 
-    /** "Next" on the email step: the account must exist on this device. */
+    /**
+     * "Next" on the email step: only the format is checked here. Whether the account exists locally
+     * or in Firebase is decided at the password step (the account may live on another phone).
+     */
     suspend fun checkEmail(email: String): String? = withContext(Dispatchers.Default) {
         val e = email.trim()
         if (e.isEmpty()) return@withContext "fill_all_fields"
         if (!EMAIL.matches(e)) return@withContext "invalid_email"
-        if (db.accounts().byEmail(e) == null) return@withContext "account_not_found"
         null
     }
 
-    suspend fun signIn(email: String, password: String): String? = withContext(Dispatchers.Default) {
+    suspend fun signIn(email: String, password: String): String? = withContext(Dispatchers.IO) {
         if (email.isBlank() || password.isEmpty()) return@withContext "fill_all_fields"
-        val acc = db.accounts().byEmail(email.trim()) ?: return@withContext "account_not_found"
+        val acc = db.accounts().byEmail(email.trim())
+        if (acc == null) {
+            // First launch on this phone for an account that lives in Firebase.
+            val remote = sync.remoteAccount(email, password) ?: return@withContext "account_not_found"
+            store.edit { it[pwKey(remote.id)] = KeystoreCipher.encrypt(PasswordHasher.hash(password)) }
+            chats.ensureSaved(remote)
+            store.edit { it[sessionKey] = remote.id }
+            return@withContext null
+        }
         if (!checkPassword(acc.id, password)) return@withContext "wrong_password"
         chats.ensureSaved(acc)
         store.edit { it[sessionKey] = acc.id }
+        // Link this local account to its Firebase user in the background, then start syncing.
+        scope.launch {
+            sync.linkSignIn(acc, password)
+            db.accounts().get(acc.id)?.let { sync.start(it) }
+        }
         null
     }
 
@@ -215,6 +254,7 @@ class SessionRepo(
         if (!checkPassword(id, old)) return@withContext "wrong_password"
         if (new.length < 8) return@withContext "password_min_8"
         store.edit { it[pwKey(id)] = KeystoreCipher.encrypt(PasswordHasher.hash(new)) }
+        sync.updatePassword(new)
         null
     }
 
@@ -224,11 +264,13 @@ class SessionRepo(
     }
 
     suspend fun signOut() {
+        sync.stop()
         store.edit { it.remove(sessionKey) }
     }
 
     /** iOS deleteCurrentAccount: own chats with their messages, gifts, photo, password, then sign out. */
     suspend fun deleteAccount(id: String) = withContext(Dispatchers.IO) {
+        db.accounts().get(id)?.let { sync.deleteRemote(it) }
         for (chat in db.chats().forOwnerOnce(id)) chats.deleteChat(chat)
         db.gifts().deleteForOwner(id)
         media.delete(db.accounts().get(id)?.avatarPath)
@@ -278,6 +320,7 @@ class SessionRepo(
         if (photo != acc.avatarPath) media.delete(acc.avatarPath)
         // Other accounts' DM rows show this name (iOS keeps the mirrors in sync too).
         chats.renamePeer(id, name.trim())
+        db.accounts().get(id)?.let { sync.publishProfile(it) }
         null
     }
 
@@ -305,7 +348,8 @@ data class OutgoingMessage(
 )
 
 /** Chats are per-owner copies; a direct message is delivered into the peer's own copy (iOS ChatService). */
-class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, private val language: () -> String) {
+class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, private val language: () -> String,
+               private val sync: SyncRepo) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun chats(owner: String): Flow<List<ChatEntity>> = db.chats().forOwner(owner)
@@ -318,55 +362,71 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
         db.chats().direct(owner.id, owner.id)?.let { return it }
         val chat = ChatEntity(UUID.randomUUID().toString(), owner.id, "saved", "", peerId = owner.id)
         db.chats().upsert(chat)
+        sync.pushChat(chat, owner)
         return chat
     }
 
     suspend fun openDirect(owner: AccountEntity, peer: AccountEntity): ChatEntity {
         if (owner.id == peer.id) return ensureSaved(owner)
         db.chats().direct(owner.id, peer.id)?.let { return it }
-        val chat = ChatEntity(UUID.randomUUID().toString(), owner.id, "direct", peer.name, peerId = peer.id)
+        val chat = ChatEntity(UUID.randomUUID().toString(), owner.id, "direct", peer.name, peerId = peer.id,
+            peerUid = peer.firebaseUid)
         db.chats().upsert(chat)
+        sync.pushChat(chat, owner)
         return chat
     }
 
     /**
      * Group or channel: one copy per member, linked by a shared key stored in peerId (as iOS shares
      * groupID), opened with a "Group created" / "Channel created" line like iOS createGroup.
+     * A channel also gets its public @username, from which the link is built.
      */
-    suspend fun createGroup(owner: AccountEntity, kind: String, title: String, about: String, memberIds: List<String>): ChatEntity {
+    suspend fun createGroup(owner: AccountEntity, kind: String, title: String, about: String, memberIds: List<String>,
+                            username: String? = null): ChatEntity {
         val key = UUID.randomUUID().toString()
         val all = (listOf(owner.id) + memberIds).distinct()
         val now = System.currentTimeMillis()
         val system = L10n.t(if (kind == "channel") "channel_created" else "group_created", language())
+        val handle = if (kind == "channel") username?.trim()?.removePrefix("@")?.ifEmpty { null } else null
         var mine: ChatEntity? = null
         for (memberId in all) {
             val chat = ChatEntity(UUID.randomUUID().toString(), memberId, kind, title.trim(), about = about.trim(), peerId = key,
-                lastMessageText = system, lastActivity = now, members = all.joinToString(","))
+                lastMessageText = system, lastActivity = now, members = all.joinToString(","), username = handle)
             db.chats().upsert(chat)
             db.messages().insert(MessageEntity(UUID.randomUUID().toString(), chat.id, owner.id, owner.name, system,
                 status = "read", createdAt = now))
             if (memberId == owner.id) mine = chat
         }
+        mine?.let { sync.pushChat(it, owner) }
         return mine!!
     }
+
+    /** A channel with this @username already exists on this phone. */
+    suspend fun channelUsernameTaken(username: String): Boolean =
+        db.chats().channelByUsername(username.trim().removePrefix("@")) != null
 
     suspend fun send(chatId: String, sender: AccountEntity, draft: OutgoingMessage) {
         val chat = db.chats().get(chatId) ?: return
         val now = System.currentTimeMillis()
+        // One Firestore document per sent message; every local copy carries the same syncId.
+        val syncId = UUID.randomUUID().toString()
         fun make(target: String, status: String) = MessageEntity(
             UUID.randomUUID().toString(), target, sender.id, sender.name, draft.text, kind = draft.kind, status = status,
             createdAt = now, replyText = draft.replyTo?.let { previewText(it) }, replySender = draft.replyTo?.senderName,
             payloadPath = draft.file?.path, fileName = draft.file?.name, fileSize = draft.file?.size ?: 0,
-            duration = draft.duration, giftCatalogId = draft.giftCatalogId,
+            duration = draft.duration, giftCatalogId = draft.giftCatalogId, syncId = syncId,
         )
         if ((chat.kind == "group" || chat.kind == "channel") && chat.peerId != null) {
+            var mineMsg: MessageEntity? = null
             for (copy in db.chats().groupCopies(chat.peerId)) {
                 val mine = copy.ownerId == sender.id
                 val m = make(copy.id, if (mine) "delivered" else "incoming")
                 db.messages().insert(m)
                 db.chats().upsert(copy.copy(lastMessageText = previewText(m), lastActivity = now,
                     unread = if (mine || copy.isMuted) copy.unread else copy.unread + 1, draft = if (mine) "" else copy.draft))
+                if (mine) mineMsg = m
             }
+            mineMsg?.let { sync.pushMessage(chat, sender, it, previewText(it)) }
             return
         }
         var delivered = chat.kind != "direct"
@@ -385,6 +445,7 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
         val m = make(chat.id, if (chat.kind == "saved") "read" else "sent")
         db.messages().insert(m)
         db.chats().upsert(chat.copy(lastMessageText = previewText(m), lastActivity = now, draft = ""))
+        sync.pushMessage(chat, sender, m, previewText(m))
         if (delivered && chat.kind != "saved") scope.launch {
             delay(450)
             db.messages().markDelivered(m.id)
@@ -407,6 +468,7 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
     suspend fun markRead(chatId: String, readerId: String) {
         val chat = db.chats().get(chatId) ?: return
         if (chat.unread > 0) db.chats().upsert(chat.copy(unread = 0))
+        sync.pushRead(chat, readerId)
         val peerId = chat.peerId ?: return
         if (chat.kind != "direct") return
         val peerChat = db.chats().direct(peerId, readerId) ?: return
@@ -415,7 +477,11 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
 
     suspend fun saveDraft(chatId: String, draft: String) {
         val chat = db.chats().get(chatId) ?: return
-        if (chat.draft != draft) db.chats().upsert(chat.copy(draft = draft))
+        if (chat.draft != draft) {
+            val updated = chat.copy(draft = draft)
+            db.chats().upsert(updated)
+            sync.pushState(updated)
+        }
     }
 
     /** Keeps the title of other accounts' DM rows equal to the peer's current name. */
@@ -425,14 +491,26 @@ class ChatRepo(private val db: FluxDatabase, private val media: MediaStore, priv
         }
     }
 
-    suspend fun togglePin(chat: ChatEntity) = db.chats().upsert(chat.copy(isPinned = !chat.isPinned))
-    suspend fun toggleMute(chat: ChatEntity) = db.chats().upsert(chat.copy(isMuted = !chat.isMuted))
+    suspend fun togglePin(chat: ChatEntity) {
+        val updated = chat.copy(isPinned = !chat.isPinned)
+        db.chats().upsert(updated)
+        sync.pushState(updated)
+    }
+
+    suspend fun toggleMute(chat: ChatEntity) {
+        val updated = chat.copy(isMuted = !chat.isMuted)
+        db.chats().upsert(updated)
+        sync.pushState(updated)
+    }
+
     suspend fun markUnread(chat: ChatEntity) = db.chats().upsert(chat.copy(unread = maxOf(1, chat.unread)))
 
     suspend fun deleteChat(chat: ChatEntity) {
         val files = db.messages().payloads(chat.id)
         db.messages().clear(chat.id)
         db.chats().delete(chat.id)
+        sync.hideChat(chat)
+        sync.detachChat(chat.id)
         dropUnused(files)
     }
 

@@ -29,7 +29,7 @@ Status: DONE = ported, PARTIAL = ported with gaps (noted), TODO = not yet ported
 | Archive (separate list) | Archive row + archived list, header button, IDs in DataStore (chats.archived) | DONE |
 | Saved Messages | Saved chat created at sign up | DONE |
 | Global search of local accounts | People section in search | DONE |
-| New contact / group / channel sheets | NewContactScreen, CreateGroupScreen | DONE |
+| New contact / group / channel sheets | NewContactScreen, CreateGroupScreen; a channel requires a public @username (3-32, latin / digits / _), the link `flux.app/@name` is generated and shown in the channel profile | DONE |
 
 ## Chat
 | iOS | Android | Status |
@@ -95,3 +95,11 @@ Status: DONE = ported, PARTIAL = ported with gaps (noted), TODO = not yet ported
 | Solid surfaces with thin borders; glass only on tab bar and top round buttons | DONE |
 | No rectangular ripple: press = scale in the control's own shape | DONE |
 | Repo layout: iOS project moved to `ios/` | TODO |
+
+## Cloud sync (Android only, not in iOS)
+| Item | Status |
+|---|---|
+| Firebase Auth (same email + password as the app), account linking on sign-in | DONE |
+| Firestore sync: chats, messages, read ticks, drafts, pin / mute, profile | DONE — see [FIREBASE.md](FIREBASE.md); inactive without `app/google-services.json` |
+| Media in Firebase Storage, avatar sync | TODO (Storage not connected yet) |
+| Push notifications (FCM) | TODO |
