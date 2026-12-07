@@ -35,6 +35,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.flux.app.FluxApplication
+import com.flux.app.ui.L10n
+import com.flux.app.ui.LocalSettings
 import com.flux.app.ui.LocalToast
 import com.flux.app.ui.components.Avatar
 import com.flux.app.ui.components.FluxField
@@ -97,6 +99,7 @@ fun CreateGroupScreen(meId: String, kind: String, onBack: () -> Unit, onOpenChat
     var username by remember { mutableStateOf("") }
     val picked = remember { mutableStateListOf<String>() }
     val scope = rememberCoroutineScope()
+    val lang = LocalSettings.current.language
     val needName = tr("enter_name")
     val isChannel = kind == "channel"
     val handle = username.trim().removePrefix("@").trim()
@@ -145,7 +148,8 @@ fun CreateGroupScreen(meId: String, kind: String, onBack: () -> Unit, onOpenChat
                     }
                     val chat = c.chats.createGroup(mine, kind, title, about, picked.toList(),
                         username = if (isChannel) handle else null)
-                    if (isChannel) c.sync.claimHandle(handle, chat.id)?.let { toast.show(tr(it)) }
+                    // tr() is @Composable, so inside the coroutine use the plain lookup with the current language.
+                    if (isChannel) c.sync.claimHandle(handle, chat.id)?.let { toast.show(L10n.t(it, lang)) }
                     onOpenChat(chat.id)
                 }
             }
